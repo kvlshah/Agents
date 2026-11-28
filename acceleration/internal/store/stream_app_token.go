@@ -13,7 +13,7 @@ import (
 )
 
 // StreamAppToken is the newest server token the gateway minted for a Stream app, sealed
-// under the deployment's keyring and bound to this row.
+// under the deployment's keyring or the app's data key, and bound to this row.
 type StreamAppToken struct {
 	bun.BaseModel `bun:"table:stream_app_tokens,alias:sat"`
 
@@ -21,10 +21,15 @@ type StreamAppToken struct {
 	CustomerID  string `bun:"customer_id,notnull"`
 	APIKey      string `bun:"api_key,notnull"`
 	Sealed      []byte `bun:"token_sealed,notnull"`
-	// KEKVersion names which key encryption key sealed this row.
-	KEKVersion int       `bun:"kek_version,notnull"`
-	ExpiresAt  time.Time `bun:"expires_at,notnull"`
-	UpdatedAt  time.Time `bun:"updated_at,notnull"`
+	// KEKVersion names which key encryption key sealed this row, and is 0 when the app's data
+	// key sealed it.
+	KEKVersion int `bun:"kek_version,notnull"`
+	// DataKeyVersion is set when Sealed is sealed under that version of the app's data key.
+	// Treat a row with a KEKVersion as under the router's key, whatever this says, since a build
+	// from before data keys rewrites the token and leaves this column as it was.
+	DataKeyVersion *int      `bun:"token_data_key_version"`
+	ExpiresAt      time.Time `bun:"expires_at,notnull"`
+	UpdatedAt      time.Time `bun:"updated_at,notnull"`
 }
 
 // Validate refuses a token without its app, its customer, its key or a sealed token.
@@ -60,6 +65,7 @@ func (r *StreamAppTokens) Keep(ctx context.Context, token *StreamAppToken) (bool
 		Set("api_key = EXCLUDED.api_key").
 		Set("token_sealed = EXCLUDED.token_sealed").
 		Set("kek_version = EXCLUDED.kek_version").
+		Set("token_data_key_version = EXCLUDED.token_data_key_version").
 		Set("expires_at = EXCLUDED.expires_at").
 		Set("updated_at = EXCLUDED.updated_at").
 		Where("sat.expires_at < EXCLUDED.expires_at").
@@ -69,6 +75,29 @@ func (r *StreamAppTokens) Keep(ctx context.Context, token *StreamAppToken) (bool
 	}
 	written, _ := result.RowsAffected()
 	return written > 0, nil
+}
+
+// Reseal writes a token sealed again under version dataKeyVersion of the app's data key over the
+// row it opened from. It answers false and writes nothing when the row has changed since it was
+// read, since a token kept in the meantime is newer than the one resealed.
+func (r *StreamAppTokens) Reseal(ctx context.Context, opened StreamAppToken, sealed []byte, dataKeyVersion int) (bool, error) {
+	result, err := r.store.global.NewUpdate().Model((*StreamAppToken)(nil)).
+		Set("token_sealed = ?", sealed).
+		Set("kek_version = 0").
+		Set("token_data_key_version = ?", dataKeyVersion).
+		Where("stream_app_pk = ?", opened.StreamAppPK).
+		Where("customer_id = ?", opened.CustomerID).
+		// Every seal makes a new blob, so an equal blob means no keep or reseal came between.
+		Where("token_sealed = ?", opened.Sealed).
+		Exec(ctx)
+	if err != nil {
+		return false, stack.Wrap(fmt.Errorf("store: reseal stream app token: %w", err))
+	}
+	written, err := result.RowsAffected()
+	if err != nil {
+		return false, stack.Wrap(fmt.Errorf("store: reseal stream app token: %w", err))
+	}
+	return written == 1, nil
 }
 
 // Get returns the token held for an app, or ErrNoStreamAppToken.

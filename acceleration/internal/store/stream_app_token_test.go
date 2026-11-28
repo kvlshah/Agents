@@ -3,6 +3,8 @@
 package store
 
 import (
+	"crypto/rand"
+	mathrand "math/rand/v2"
 	"time"
 )
 
@@ -45,4 +47,96 @@ func (s *StoreSuite) TestStreamAppTokenQueryBudgets() {
 		_, err := s.store.StreamAppTokens.Get(s.ctx, 43)
 		s.Require().NoError(err)
 	}))
+}
+
+// streamAppPK is an app id no other test uses, so the suite's runs do not share rows.
+func streamAppPK() int64 {
+	return 1_000_000 + mathrand.Int64N(1_000_000_000_000)
+}
+
+func (s *StoreSuite) TestAStreamAppTokenKeepsTheDataKeyVersionOfTheKeyThatSealedIt() {
+	pk := streamAppPK()
+	token := StreamAppToken{StreamAppPK: pk, CustomerID: "app", APIKey: "key", Sealed: []byte("data-key-blob"),
+		DataKeyVersion: new(1), ExpiresAt: s.base}
+	_, err := s.store.StreamAppTokens.Keep(s.ctx, &token)
+	s.Require().NoError(err)
+	read, err := s.store.StreamAppTokens.Get(s.ctx, pk)
+	s.Require().NoError(err)
+	s.Equal(new(1), read.DataKeyVersion)
+	s.Zero(read.KEKVersion)
+
+	later := token
+	later.Sealed, later.KEKVersion, later.DataKeyVersion, later.ExpiresAt = []byte("router-key-blob"), 1, nil, s.base.Add(time.Hour)
+	_, err = s.store.StreamAppTokens.Keep(s.ctx, &later)
+	s.Require().NoError(err)
+	read, err = s.store.StreamAppTokens.Get(s.ctx, pk)
+	s.Require().NoError(err)
+	s.Nil(read.DataKeyVersion, "a token kept under the router's key names no data key")
+	s.Equal(1, read.KEKVersion)
+}
+
+// resealRows are three tokens under the router's key that hold the same blob: two of one
+// customer's apps and one of another customer's.
+func (s *StoreSuite) resealRows() (target, sibling, other StreamAppToken) {
+	keep := func(customer string) StreamAppToken {
+		token := StreamAppToken{StreamAppPK: streamAppPK(), CustomerID: customer, APIKey: "key", Sealed: []byte("same-blob"),
+			KEKVersion: 1, ExpiresAt: s.base}
+		_, err := s.store.StreamAppTokens.Keep(s.ctx, &token)
+		s.Require().NoError(err)
+		read, err := s.store.StreamAppTokens.Get(s.ctx, token.StreamAppPK)
+		s.Require().NoError(err)
+		return read
+	}
+	customer := "customer-" + rand.Text()
+	return keep(customer), keep(customer), keep("customer-" + rand.Text())
+}
+
+func (s *StoreSuite) streamAppToken(pk int64) StreamAppToken {
+	read, err := s.store.StreamAppTokens.Get(s.ctx, pk)
+	s.Require().NoError(err)
+	return read
+}
+
+func (s *StoreSuite) TestAResealedStreamAppTokenIsUnderTheDataKeyAndNoOtherRowChanges() {
+	target, sibling, other := s.resealRows()
+
+	resealed, err := s.store.StreamAppTokens.Reseal(s.ctx, target, []byte("resealed-blob"), 1)
+
+	s.Require().NoError(err)
+	s.True(resealed)
+	read := s.streamAppToken(target.StreamAppPK)
+	s.Equal([]byte("resealed-blob"), read.Sealed)
+	s.Zero(read.KEKVersion)
+	s.Equal(new(1), read.DataKeyVersion)
+	s.Equal(sibling, s.streamAppToken(sibling.StreamAppPK), "another app of the same customer is left as it was")
+	s.Equal(other, s.streamAppToken(other.StreamAppPK), "another customer's app is left as it was")
+}
+
+func (s *StoreSuite) TestAResealOfAnotherCustomersStreamAppTokenWritesNothing() {
+	_, _, other := s.resealRows()
+	opened := other
+	opened.CustomerID = "customer-" + rand.Text()
+
+	resealed, err := s.store.StreamAppTokens.Reseal(s.ctx, opened, []byte("resealed-blob"), 1)
+
+	s.Require().NoError(err)
+	s.False(resealed)
+	s.Equal(other, s.streamAppToken(other.StreamAppPK))
+}
+
+func (s *StoreSuite) TestAResealLosesToAStreamAppTokenKeptAfterTheOldOneWasRead() {
+	target, _, _ := s.resealRows()
+	newer := target
+	newer.Sealed, newer.ExpiresAt = []byte("newer-blob"), s.base.Add(time.Hour)
+	_, err := s.store.StreamAppTokens.Keep(s.ctx, &newer)
+	s.Require().NoError(err)
+
+	resealed, err := s.store.StreamAppTokens.Reseal(s.ctx, target, []byte("resealed-blob"), 1)
+
+	s.Require().NoError(err)
+	s.False(resealed)
+	read := s.streamAppToken(target.StreamAppPK)
+	s.Equal([]byte("newer-blob"), read.Sealed)
+	s.Equal(1, read.KEKVersion)
+	s.Nil(read.DataKeyVersion)
 }
